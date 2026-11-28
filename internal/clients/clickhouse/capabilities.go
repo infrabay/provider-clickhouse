@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -14,8 +15,18 @@ import (
 )
 
 // CapabilityTTL is how long a probe result is reused. Refreshing picks up
-// server upgrades.
+// server upgrades. A missing system table column is the exception: it is
+// remembered for as long as the server version stays the same, up to
+// MissingColumnTTL (see HasSystemColumn).
 const CapabilityTTL = 10 * time.Minute
+
+// MissingColumnTTL bounds how long a missing system table column is
+// remembered while the server version stays the same. The version and the
+// column probe are separate queries, so a column probe can reach a server of
+// another version without the version probe noticing; this limit is how long
+// such a wrong result can last. It costs one failed probe a day per missing
+// column.
+const MissingColumnTTL = 24 * time.Hour
 
 // ServerInfo is probed when a client is created. These probes need no grants,
 // so a failure means the connection or authentication is broken.
@@ -41,6 +52,11 @@ const (
 	QueryUserDirectories = "SELECT name, type, params, precedence FROM system.user_directories ORDER BY precedence"
 	QueryClusterHosts    = "SELECT count() FROM system.clusters WHERE cluster = {cluster:String}"
 	QueryPrivilegeExists = "SELECT count() FROM system.privileges WHERE privilege = {privilege:String}"
+
+	// QueryServerVersion reads the version that column probe results are
+	// pinned to, and the server UUID that tells whether the endpoint
+	// reaches more than one server. It needs no grants.
+	QueryServerVersion = "SELECT version(), toString(serverUUID())"
 
 	// QueryPrivileges reads the privilege catalogue. system.privileges is
 	// readable without grants. NULL levels and parents are read as "".
@@ -96,30 +112,79 @@ const (
 type probeResult struct {
 	value any
 	at    time.Time
+	// pinned results are kept for MissingColumnTTL instead of CapabilityTTL
+	// while the endpoint has shown a single server; see HasSystemColumn.
+	pinned bool
+}
+
+// A probeCall is a probe in flight. Callers that miss the cache meanwhile
+// wait for it instead of sending the same query.
+type probeCall struct {
+	done  chan struct{}
+	value any
+	err   error
+	// abandoned is set when the probe failed after its caller's context
+	// ended, or panicked: that failure is not the others' to share, so they
+	// probe again.
+	abandoned bool
 }
 
 // Capabilities caches server capability probes. Probes run lazily, when the
 // first managed resource that needs them is reconciled, and their results are
-// reused for CapabilityTTL. A failing probe is reported to the caller only
-// and is not cached, so it never fails other kinds.
+// reused for CapabilityTTL; a missing system table column is remembered for
+// as long as the server version stays the same, up to MissingColumnTTL
+// (HasSystemColumn). Callers that miss the cache while a probe runs share
+// its result. A failing probe is reported to those callers only and is not
+// cached, so it never fails other kinds.
 type Capabilities struct {
-	now func() time.Time
-	ttl time.Duration
+	now    func() time.Time
+	ttl    time.Duration
+	pinTTL time.Duration
 
 	mu      sync.Mutex
 	results map[string]probeResult
+	calls   map[string]*probeCall
+	// version is what the version probe reported last, and servers are the
+	// server UUIDs it has seen. A second UUID means the endpoint balances
+	// over several servers, which may run different versions during a
+	// rolling upgrade; pinned results then expire like the others. servers
+	// is kept for the life of the cache and only for this: the cache
+	// entry's ServerSet, which guards access-entity writes, is separate.
+	// gen counts the version changes; see observeServer.
+	version string
+	gen     uint64
+	servers map[string]struct{}
 }
 
 // NewCapabilities returns an empty capability cache.
 func NewCapabilities() *Capabilities {
-	return &Capabilities{now: time.Now, ttl: CapabilityTTL, results: map[string]probeResult{}}
+	return &Capabilities{
+		now:     time.Now,
+		ttl:     CapabilityTTL,
+		pinTTL:  MissingColumnTTL,
+		results: map[string]probeResult{},
+		calls:   map[string]*probeCall{},
+		servers: map[string]struct{}{},
+	}
 }
 
 func (c *Capabilities) get(key string) (any, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.getLocked(key)
+}
+
+// getLocked returns a cached result. c.mu must be held.
+func (c *Capabilities) getLocked(key string) (any, bool) {
 	r, ok := c.results[key]
-	if !ok || c.now().Sub(r.at) > c.ttl {
+	if !ok {
+		return nil, false
+	}
+	ttl := c.ttl
+	if r.pinned && len(c.servers) <= 1 {
+		ttl = c.pinTTL
+	}
+	if c.now().Sub(r.at) > ttl {
 		return nil, false
 	}
 	return r.value, true
@@ -138,17 +203,85 @@ func (c *Capabilities) put(key string, v any) {
 	c.results[key] = probeResult{value: v, at: c.now()}
 }
 
+// probe returns the cached result of key, or runs fn and caches its result.
+// Concurrent reconciles often miss the same expired entry at once; they
+// share one run of fn instead of each sending the query. The price is that
+// a probe stuck on a hung connection holds up the callers of its key, which
+// would otherwise have used other connections, until it fails (at the
+// latest at the driver's read timeout) or their own context ends. Nothing
+// is cached then, so the next reconcile recovers.
 func probe[T any](ctx context.Context, c *Capabilities, key string, fn func(context.Context) (T, error)) (T, error) {
-	if v, ok := c.get(key); ok {
-		return v.(T), nil //nolint:forcetypeassert // Keys are private and typed by their probe.
+	return pinnedProbe(ctx, c, key, 0, nil, fn)
+}
+
+// pinnedProbe is probe for a result that holds for one server version: key
+// names the version, gen is its generation (see observeServer), and pin
+// decides whether a result is pinned. Without pin, gen is ignored. Callers
+// share only a probe of their own generation, and the result is cached only
+// if the version has not changed since gen.
+func pinnedProbe[T any](ctx context.Context, c *Capabilities, key string, gen uint64, pin func(T) bool, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	callKey := key
+	if pin != nil {
+		callKey += "#" + strconv.FormatUint(gen, 10)
 	}
-	v, err := fn(ctx)
-	if err != nil {
-		var zero T
-		return zero, err
+	for {
+		c.mu.Lock()
+		if v, ok := c.getLocked(key); ok {
+			c.mu.Unlock()
+			return v.(T), nil //nolint:forcetypeassert // Keys are private and typed by their probe.
+		}
+		call, running := c.calls[callKey]
+		if !running {
+			call = &probeCall{done: make(chan struct{})}
+			c.calls[callKey] = call
+			c.mu.Unlock()
+			return runProbe(ctx, c, key, callKey, gen, call, pin, fn)
+		}
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return zero, Sanitize(ctx.Err(), false)
+		}
+		switch {
+		case call.abandoned:
+			continue
+		case call.err != nil:
+			return zero, call.err
+		}
+		return call.value.(T), nil //nolint:forcetypeassert // As above.
 	}
-	c.put(key, v)
-	return v, nil
+}
+
+// runProbe runs fn for call, which is c.calls[callKey]. A result is cached
+// under key and shared with the waiting callers; if the version changed
+// while a pinned probe ran, its result is shared but not cached. A failure
+// is shared but not cached, unless this caller's context had ended: the
+// others then probe again, so that one cancelled reconcile does not fail the
+// rest.
+func runProbe[T any](ctx context.Context, c *Capabilities, key, callKey string, gen uint64, call *probeCall, pin func(T) bool, fn func(context.Context) (T, error)) (v T, err error) {
+	ran := false
+	defer func() {
+		c.mu.Lock()
+		delete(c.calls, callKey)
+		switch {
+		case !ran || (err != nil && ctx.Err() != nil):
+			call.abandoned = true
+		case err != nil:
+			call.err = err
+		default:
+			if pin == nil || gen == c.gen {
+				c.results[key] = probeResult{value: v, at: c.now(), pinned: pin != nil && pin(v)}
+			}
+			call.value = v
+		}
+		c.mu.Unlock()
+		close(call.done)
+	}()
+	v, err = fn(ctx)
+	ran = true
+	return v, err
 }
 
 // TableDenied reports whether a read of system.<table> was refused for a
@@ -317,12 +450,76 @@ func (c *Capabilities) ClusterHosts(ctx context.Context, db DB, cluster string) 
 	})
 }
 
+// observedVersion is a server version and its generation (see
+// observeServer).
+type observedVersion struct {
+	name string
+	gen  uint64
+}
+
+// serverVersion returns the server version, read with QueryServerVersion
+// and cached for CapabilityTTL, so that an upgrade is noticed within the TTL.
+func (c *Capabilities) serverVersion(ctx context.Context, db DB) (observedVersion, error) {
+	return probe(ctx, c, "version", func(ctx context.Context) (observedVersion, error) {
+		var version, uuid string
+		if err := QueryRow(ctx, db, QueryServerVersion, nil, &version, &uuid); err != nil {
+			return observedVersion{}, WithDefaultReason(err)
+		}
+		return observedVersion{name: version, gen: c.observeServer(version, uuid)}, nil
+	})
+}
+
+// observeServer records what the version probe read and returns the
+// version's generation, which each version change increments. A change
+// unpins every result: one pinned just before it may have come from the new
+// server and been stored under the old version, which a rollback would
+// bring back. A column probe still running then may likewise have reached
+// either version, so its result is not cached, and callers of the new
+// generation do not wait for it (pinnedProbe), even if the version changes
+// back before it ends.
+func (c *Capabilities) observeServer(version, uuid string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if uuid != "" {
+		c.servers[uuid] = struct{}{}
+	}
+	if version == c.version {
+		return c.gen
+	}
+	c.version = version
+	c.gen++
+	for k, r := range c.results {
+		if r.pinned {
+			delete(c.results, k)
+		}
+	}
+	return c.gen
+}
+
 // HasSystemColumn reports whether a system table has a column, e.g.
 // system.grants.is_wildcard or system.users.valid_until (see
 // QuerySystemColumnProbe). A missing column is false; any other failure,
-// such as 497 without the grant that reading the table needs, is returned.
+// such as 497 without the grant that reading the table needs, is returned
+// and not cached.
+//
+// The columns of system tables are compiled into the server, so a missing
+// column is remembered until the server version changes, up to
+// MissingColumnTTL, instead of for CapabilityTTL: its probe fails on the
+// server, which logs and counts every failure as an exception. A present
+// column is probed again after CapabilityTTL, as before. Behind an endpoint
+// that balances over several servers, the version and the column probe may
+// reach different servers, so once the version probe has seen a second
+// server UUID, a missing column expires after CapabilityTTL too.
+// MissingColumnTTL bounds what this misses: a second server the version
+// probe never reaches, or a server that ran another version only between
+// two version probes.
 func (c *Capabilities) HasSystemColumn(ctx context.Context, db DB, table, column string) (bool, error) {
-	return probe(ctx, c, "column/"+table+"."+column, func(ctx context.Context) (bool, error) {
+	version, err := c.serverVersion(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	missing := func(present bool) bool { return !present }
+	return pinnedProbe(ctx, c, "column/"+table+"."+column+"@"+version.name, version.gen, missing, func(ctx context.Context) (bool, error) {
 		err := db.Query(ctx, QuerySystemColumnProbe(table, column), nil, func(Row) error { return nil })
 		switch {
 		case err == nil:
