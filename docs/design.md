@@ -2446,7 +2446,7 @@ Stack (A) is the lowest-risk option. It matches crossplane-runtime v2.4.2's own 
 
 | Component | Version |
 |---|---|
-| Go | `go 1.26.0`, `toolchain go1.27.2` |
+| Go | `go 1.26.0`, `toolchain go1.27.4` |
 | crossplane-runtime | `github.com/crossplane/crossplane-runtime/v2 v2.4.2` |
 | Crossplane shared APIs | `github.com/crossplane/crossplane/apis/v2 v2.4.2` (`xpv2 ".../core/v2"`) |
 | Kubernetes | `k8s.io/* v0.35.3`, `sigs.k8s.io/controller-runtime v0.23.1` |
