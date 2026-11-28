@@ -5,8 +5,11 @@ package clickhouse_test
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	ch "github.com/infrabay/provider-clickhouse/internal/clients/clickhouse"
 	"github.com/infrabay/provider-clickhouse/internal/clients/clickhouse/fake"
@@ -214,15 +217,20 @@ func TestStorageReadOnlyAmbiguous(t *testing.T) {
 func TestHasSystemColumn(t *testing.T) {
 	ctx := context.Background()
 	cases := map[string]struct {
-		res     fake.Result
-		want    bool
-		wantErr reason.Reason
+		versionErr error
+		res        fake.Result
+		want       bool
+		wantErr    reason.Reason
+		// probes is how often two calls send the column probe: once when
+		// the result is cached, twice when it is not.
+		probes int
 	}{
-		"Present":        {res: fake.Rows(), want: true},
-		"Missing":        {res: fake.Error(fake.Exception(47, "Unknown expression identifier `valid_until`"))},
-		"MissingLegacy":  {res: fake.Error(fake.Exception(16, "There is no column valid_until in table"))},
-		"NoGrant":        {res: fake.Error(fake.Exception(497, "necessary to have the grant SHOW USERS")), wantErr: reason.PermissionDenied},
-		"TransportError": {res: fake.Error(&ch.TransportError{Category: "timeout"}), wantErr: "any"},
+		"Present":        {res: fake.Rows(), want: true, probes: 1},
+		"Missing":        {res: fake.Error(fake.Exception(47, "Unknown expression identifier `valid_until`")), probes: 1},
+		"MissingLegacy":  {res: fake.Error(fake.Exception(16, "There is no column valid_until in table")), probes: 1},
+		"NoGrant":        {res: fake.Error(fake.Exception(497, "necessary to have the grant SHOW USERS")), wantErr: reason.PermissionDenied, probes: 2},
+		"TransportError": {res: fake.Error(&ch.TransportError{Category: "timeout"}), wantErr: "any", probes: 2},
+		"VersionFails":   {versionErr: &ch.TransportError{Category: "timeout"}, res: fake.Rows(), wantErr: "any"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -230,19 +238,29 @@ func TestHasSystemColumn(t *testing.T) {
 			if q != "SELECT `valid_until` FROM system.`users` LIMIT 0" {
 				t.Fatalf("probe = %q", q)
 			}
-			db := fake.NewDB().On(q, tc.res)
-			got, err := ch.NewCapabilities().UsersValidUntil(ctx, db)
-			switch {
-			case tc.wantErr == "any":
-				if err == nil {
-					t.Fatal("a transport error must be returned, never 'missing'")
+			version := fake.Row("25.3.3.42", "s1")
+			if tc.versionErr != nil {
+				version = fake.Error(tc.versionErr)
+			}
+			db := fake.NewDB().On(ch.QueryServerVersion, version).On(q, tc.res)
+			c := ch.NewCapabilities()
+			for range 2 {
+				got, err := c.UsersValidUntil(ctx, db)
+				switch {
+				case tc.wantErr == "any":
+					if err == nil {
+						t.Fatal("a transport error must be returned, never 'missing'")
+					}
+				case tc.wantErr != "":
+					if !reason.Is(err, tc.wantErr) {
+						t.Fatalf("err = %v, want %s", err, tc.wantErr)
+					}
+				case err != nil || got != tc.want:
+					t.Fatalf("UsersValidUntil() = %t, %v; want %t", got, err, tc.want)
 				}
-			case tc.wantErr != "":
-				if !reason.Is(err, tc.wantErr) {
-					t.Fatalf("err = %v, want %s", err, tc.wantErr)
-				}
-			case err != nil || got != tc.want:
-				t.Fatalf("UsersValidUntil() = %t, %v; want %t", got, err, tc.want)
+			}
+			if n := db.Count(q); n != tc.probes {
+				t.Errorf("two calls sent the probe %d times, want %d", n, tc.probes)
 			}
 		})
 	}
@@ -262,6 +280,7 @@ func TestGrantsColumns(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			db := fake.NewDB().
+				On(ch.QueryServerVersion, fake.Row(name, "s1")).
 				On(ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnAccessObject), tc.accessObject).
 				On(ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnIsWildcard), tc.isWildcard)
 			c := ch.NewCapabilities()
@@ -275,10 +294,290 @@ func TestGrantsColumns(t *testing.T) {
 					t.Fatalf("GrantsIsWildcard() = %t, %v", wc, err)
 				}
 			}
-			if len(db.Seen) != 2 {
-				t.Errorf("probes ran %d times, want 2 (cached per client)", len(db.Seen))
+			for _, q := range []string{
+				ch.QueryServerVersion,
+				ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnAccessObject),
+				ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnIsWildcard),
+			} {
+				if n := db.Count(q); n != 1 {
+					t.Errorf("%q ran %d times, want once (cached per client)", q, n)
+				}
 			}
 		})
+	}
+}
+
+// TestConcurrentProbesShareOneQuery: reconciles that miss the cache while a
+// probe runs wait for it and share its result instead of each sending the
+// query. On a server without is_wildcard every one of those probes failed
+// on the server, up to 9 at once.
+func TestConcurrentProbesShareOneQuery(t *testing.T) {
+	const callers = 8
+	db, isWildcard, release := blockedIsWildcard(t, func(int) fake.Result { return missingIsWildcard })
+	c := ch.NewCapabilities()
+	primeVersion(t, c, db)
+	joined := make(chan struct{}, callers)
+	var results []<-chan wildcardResult
+	for range callers {
+		results = append(results, isWildcardAsync(&waitingCtx{Context: context.Background(), joined: joined}, c, db))
+	}
+	awaitJoined(t, joined, callers-1)
+	release()
+	for _, r := range results {
+		if r := <-r; r.err != nil || r.present {
+			t.Errorf("GrantsIsWildcard() = %t, %v; want false", r.present, r.err)
+		}
+	}
+	if n := db.Count(isWildcard); n != 1 {
+		t.Errorf("%d concurrent callers sent the probe %d times, want once", callers, n)
+	}
+}
+
+// TestColdStartSharesBothProbes: on an empty cache, as after a provider
+// start, concurrent callers share one version probe and then one column
+// probe. A new leader once sent 9 is_wildcard probes at once.
+func TestColdStartSharesBothProbes(t *testing.T) {
+	const callers = 9
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	isWildcard := ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnIsWildcard)
+	db := fake.NewDB().
+		OnFunc(ch.QueryServerVersion, func(ch.Params) fake.Result {
+			<-gate
+			return fake.Row("26.6.4.20001.altinityantalya", "s1")
+		}).
+		On(isWildcard, missingIsWildcard)
+	c := ch.NewCapabilities()
+	joined := make(chan struct{}, callers)
+	var results []<-chan wildcardResult
+	for range callers {
+		results = append(results, isWildcardAsync(&waitingCtx{Context: context.Background(), joined: joined}, c, db))
+	}
+	// Every caller but the probing one waits for the version probe; after
+	// it, the column probe runs once, whatever the order the callers wake
+	// up in, because its result is cached.
+	awaitJoined(t, joined, callers-1)
+	release()
+	for _, r := range results {
+		if r := <-r; r.err != nil || r.present {
+			t.Errorf("GrantsIsWildcard() = %t, %v; want false", r.present, r.err)
+		}
+	}
+	for _, q := range []string{ch.QueryServerVersion, isWildcard} {
+		if n := db.Count(q); n != 1 {
+			t.Errorf("%d callers on an empty cache sent %q %d times, want once", callers, q, n)
+		}
+	}
+}
+
+// TestCancelledProbeCaller: a caller whose context ends stops waiting, and
+// its failure is never shared: the other callers get the probe's result.
+func TestCancelledProbeCaller(t *testing.T) {
+	t.Run("Waiting", func(t *testing.T) {
+		db, isWildcard, release := blockedIsWildcard(t, func(int) fake.Result { return missingIsWildcard })
+		c := ch.NewCapabilities()
+		primeVersion(t, c, db)
+		first := isWildcardAsync(context.Background(), c, db)
+		awaitProbe(t, db, isWildcard, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		joined := make(chan struct{}, 1)
+		waiting := isWildcardAsync(&waitingCtx{Context: ctx, joined: joined}, c, db)
+		awaitJoined(t, joined, 1)
+
+		cancel()
+		if r := <-waiting; !errors.Is(r.err, context.Canceled) {
+			t.Errorf("the cancelled caller got %v, want its own cancellation", r.err)
+		}
+		release()
+		if r := <-first; r.err != nil || r.present {
+			t.Errorf("the probing caller got %t, %v; want false", r.present, r.err)
+		}
+		if got, err := c.GrantsIsWildcard(context.Background(), db); err != nil || got || db.Count(isWildcard) != 1 {
+			t.Errorf("GrantsIsWildcard() = %t, %v after %d probes; want the cached false", got, err, db.Count(isWildcard))
+		}
+	})
+
+	t.Run("Probing", func(t *testing.T) {
+		// The first probe fails the way the driver fails a query whose
+		// context ended; the second one runs for the waiting caller.
+		db, isWildcard, release := blockedIsWildcard(t, func(n int) fake.Result {
+			if n == 1 {
+				return fake.Error(&ch.TransportError{Category: "canceled"})
+			}
+			return missingIsWildcard
+		})
+		c := ch.NewCapabilities()
+		primeVersion(t, c, db)
+		ctx, cancel := context.WithCancel(context.Background())
+		first := isWildcardAsync(ctx, c, db)
+		awaitProbe(t, db, isWildcard, 1)
+		joined := make(chan struct{}, 1)
+		waiting := isWildcardAsync(&waitingCtx{Context: context.Background(), joined: joined}, c, db)
+		awaitJoined(t, joined, 1)
+
+		cancel()
+		release()
+		if r := <-first; r.err == nil {
+			t.Error("the cancelled caller must get its own failure")
+		}
+		if r := <-waiting; r.err != nil || r.present {
+			t.Errorf("the waiting caller got %t, %v; want false from its own probe", r.present, r.err)
+		}
+		if n := db.Count(isWildcard); n != 2 {
+			t.Errorf("the probe ran %d times, want 2", n)
+		}
+	})
+
+	t.Run("Failing", func(t *testing.T) {
+		// A failure that is not the caller's cancellation is shared, and
+		// not cached.
+		db, isWildcard, release := blockedIsWildcard(t, func(int) fake.Result {
+			return fake.Error(fake.Exception(ch.CodeAccessDenied, "necessary to have the grant SELECT ON system.grants"))
+		})
+		c := ch.NewCapabilities()
+		primeVersion(t, c, db)
+		first := isWildcardAsync(context.Background(), c, db)
+		awaitProbe(t, db, isWildcard, 1)
+		joined := make(chan struct{}, 1)
+		waiting := isWildcardAsync(&waitingCtx{Context: context.Background(), joined: joined}, c, db)
+		awaitJoined(t, joined, 1)
+
+		release()
+		for _, r := range []<-chan wildcardResult{first, waiting} {
+			if r := <-r; !reason.Is(r.err, reason.PermissionDenied) {
+				t.Errorf("err = %v, want PermissionDenied", r.err)
+			}
+		}
+		if n := db.Count(isWildcard); n != 1 {
+			t.Errorf("the probe ran %d times, want once", n)
+		}
+		if _, err := c.GrantsIsWildcard(context.Background(), db); !reason.Is(err, reason.PermissionDenied) || db.Count(isWildcard) != 2 {
+			t.Errorf("a failure must not be cached: %v after %d probes", err, db.Count(isWildcard))
+		}
+	})
+}
+
+// TestPanickingProbe: a probe that panics leaves nothing cached or shared,
+// and a waiting caller probes again instead of waiting forever.
+func TestPanickingProbe(t *testing.T) {
+	db, isWildcard, release := blockedIsWildcard(t, func(n int) fake.Result {
+		if n == 1 {
+			panic("probe failed")
+		}
+		return missingIsWildcard
+	})
+	c := ch.NewCapabilities()
+	primeVersion(t, c, db)
+	recovered := make(chan any, 1)
+	go func() {
+		defer func() { recovered <- recover() }()
+		_, _ = c.GrantsIsWildcard(context.Background(), db)
+	}()
+	awaitProbe(t, db, isWildcard, 1)
+	joined := make(chan struct{}, 1)
+	waiting := isWildcardAsync(&waitingCtx{Context: context.Background(), joined: joined}, c, db)
+	awaitJoined(t, joined, 1)
+
+	release()
+	if p := <-recovered; p == nil {
+		t.Error("the panic must reach the probing caller")
+	}
+	if r := <-waiting; r.err != nil || r.present {
+		t.Errorf("the waiting caller got %t, %v; want false from its own probe", r.present, r.err)
+	}
+	if n := db.Count(isWildcard); n != 2 {
+		t.Errorf("the probe ran %d times, want 2", n)
+	}
+}
+
+var missingIsWildcard = fake.Error(fake.Exception(ch.CodeUnknownIdentifier, "Unknown expression identifier `is_wildcard`"))
+
+type wildcardResult struct {
+	present bool
+	err     error
+}
+
+// isWildcardAsync calls GrantsIsWildcard in a goroutine.
+func isWildcardAsync(ctx context.Context, c *ch.Capabilities, db ch.DB) <-chan wildcardResult {
+	out := make(chan wildcardResult, 1)
+	go func() {
+		present, err := c.GrantsIsWildcard(ctx, db)
+		out <- wildcardResult{present, err}
+	}()
+	return out
+}
+
+// blockedIsWildcard returns a DB whose is_wildcard probe waits until release
+// is called (or the test ends) and then returns result(n) for its n-th run.
+func blockedIsWildcard(t *testing.T, result func(n int) fake.Result) (db *fake.DB, isWildcard string, release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	release = sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	isWildcard = ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnIsWildcard)
+	var mu sync.Mutex
+	runs := 0
+	db = fake.NewDB().
+		On(ch.QueryServerVersion, fake.Row("26.6.4.20001.altinityantalya", "s1")).
+		On(ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnAccessObject), fake.Rows()).
+		OnFunc(isWildcard, func(ch.Params) fake.Result {
+			<-gate
+			mu.Lock()
+			defer mu.Unlock()
+			runs++
+			return result(runs)
+		})
+	return db, isWildcard, release
+}
+
+// primeVersion reads the server version, so that the callers of a test
+// wait only for the column probe.
+func primeVersion(t *testing.T, c *ch.Capabilities, db *fake.DB) {
+	t.Helper()
+	if _, err := c.GrantsAccessObject(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitingCtx sends on joined the first time a caller selects on its Done
+// channel. A probe does that only while it waits for another caller's probe
+// of the same key. This relies on fake.DB ignoring the context: if it read
+// ctx.Done(), the probing caller would report joined too, and the tests
+// would no longer prove that the others wait.
+type waitingCtx struct {
+	context.Context
+	joined chan<- struct{}
+	once   sync.Once
+}
+
+func (c *waitingCtx) Done() <-chan struct{} {
+	c.once.Do(func() { c.joined <- struct{}{} })
+	return c.Context.Done()
+}
+
+// awaitJoined waits until n callers wait for a running probe.
+func awaitJoined(t *testing.T, joined <-chan struct{}, n int) {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for range n {
+		select {
+		case <-joined:
+		case <-timeout:
+			t.Fatal("the callers did not wait for the running probe")
+		}
+	}
+}
+
+// awaitProbe waits until db has received query n times.
+func awaitProbe(t *testing.T, db *fake.DB, query string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for db.Count(query) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%q was not sent", query)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

@@ -202,8 +202,8 @@ var (
 )
 
 // WithProfile scripts every capability probe for a server version: the jwt
-// probe, the user directories, the system table columns and the database
-// comment privilege.
+// probe, the user directories, the server version, the system table columns
+// and the database comment privilege.
 func (d *DB) WithProfile(p Profile) *DB {
 	jwt := Rows([]any{"CreateUserQuery (children 1)"})
 	if !p.JWTUsers {
@@ -234,10 +234,25 @@ func (d *DB) WithProfile(p Profile) *DB {
 			[]any{ch.StorageUsersXML, ch.StorageUsersXML, `{"path":"\/etc\/clickhouse-server\/users.xml"}`, uint64(1)},
 			[]any{storage, storage, `{}`, uint64(2)},
 			[]any{other, other, `{}`, uint64(3)})).
+		On(ch.QueryServerVersion, Row(p.Version, "s1")).
 		On(ch.QuerySystemColumnProbe(ch.TableUsers, ch.ColumnValidUntil), column(p.ValidUntil)).
 		On(ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnAccessObject), column(p.AccessObject)).
 		On(ch.QuerySystemColumnProbe(ch.TableGrants, ch.ColumnIsWildcard), column(p.IsWildcard)).
 		On(ch.QueryPrivilegeExists, Row(comment))
+}
+
+// Count returns how often Query received query. It is safe to call while
+// queries run.
+func (d *DB) Count(query string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for _, q := range d.Seen {
+		if q == query {
+			n++
+		}
+	}
+	return n
 }
 
 // Query implements ch.DB.
